@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "routes": [
+    { "src": "/api/vehicle", "dest": "app.py" },
+    { "src": "/(.*)", "dest": "app.py" }
+  ]
+}
