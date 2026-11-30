@@ -1,8 +1,12 @@
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 import json
+import os
+import random
 import re
+import time
 import urllib.request
+from urllib.error import HTTPError
 
 
 BAJAJ_URL = (
@@ -11,7 +15,11 @@ BAJAJ_URL = (
 )
 CLASSIFIER_URL = "https://lodi-alpha.vercel.app/"
 
-# car vs bike presets
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 PRESETS = {
     "car": {
         "vehicleTypeCode": "22",
@@ -24,7 +32,7 @@ PRESETS = {
     },
     "bike": {
         "vehicleTypeCode": "21",
-        "productCode": "1802",  # adjust if Network shows different
+        "productCode": "1802",
         "planCode": "1802",
         "referer": (
             "https://www.bajajgeneralinsurance.com/motor-insurance/"
@@ -47,8 +55,18 @@ def format_reg(reg: str) -> str:
     return f"{m.group(1)}-{rto}-{m.group(3)}-{m.group(4)}"
 
 
+def _urlopen_with_retry(req: urllib.request.Request, timeout: int, retries: int = 1):
+    for attempt in range(retries + 1):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except HTTPError as e:
+            if e.code == 403 and attempt < retries:
+                time.sleep(random.uniform(0.5, 1.1))
+                continue
+            raise
+
+
 def _extract_kind_from_payload(payload) -> str | None:
-    """Detect only 'bike' or 'car' from classifier response."""
     bike_tokens = ("bike", "two", "2w", "motorcycle", "scooter", "moped")
     car_tokens = ("car", "four", "4w", "lmv", "sedan", "suv", "hatchback")
 
@@ -78,22 +96,21 @@ def _extract_kind_from_payload(payload) -> str | None:
 
 
 def classify_vehicle(reg: str) -> str:
-    """Call classifier API only to determine 'car' or 'bike'."""
     reg_norm = normalize(reg)
     url = f"{CLASSIFIER_URL}?{urlencode({'reg_number': reg_norm})}"
     req = urllib.request.Request(
         url,
         method="GET",
         headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
             "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-IN,en;q=0.9",
+            "Referer": CLASSIFIER_URL,
+            "Origin": "https://lodi-alpha.vercel.app",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _urlopen_with_retry(req, timeout=20, retries=1) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw)
@@ -150,10 +167,7 @@ def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) 
         data=form,
         method="POST",
         headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
             "Referer": p["referer"],
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-IN,en;q=0.9",
@@ -162,7 +176,7 @@ def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) 
         },
     )
 
-    with urllib.request.urlopen(req, timeout=40) as resp:
+    with _urlopen_with_retry(req, timeout=40, retries=1) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         try:
             data = json.loads(raw)
@@ -192,13 +206,14 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        qs = parse_qs(urlparse(self.path).query)
-        reg = (qs.get("reg") or qs.get("rc") or [""])[0].strip()
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        reg = (qs.get("reg") or qs.get("rc") or qs.get("reg_number") or [""])[0].strip()
         raw_kind = (qs.get("type") or qs.get("vehicle") or [""])[0].strip().lower()
         kind = raw_kind if raw_kind in PRESETS else None
 
         if not reg:
-            self._json(400, {"ok": False, "error": "missing ?reg=UP42AL8182"})
+            self._json(400, {"ok": False, "error": "missing query param: ?reg=UP42AL8182"})
             return
 
         try:
@@ -210,10 +225,18 @@ class handler(BaseHTTPRequestHandler):
             self._json(502, {"ok": False, "error": str(e)})
 
     def _json(self, code, obj):
-        b = json.dumps(obj, ensure_ascii=False).encode()
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self._cors()
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
+
+
+# Railway / Render direct process entrypoint
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), handler)
+    print(f"Server started on port {port}")
+    server.serve_forever()
