@@ -1,5 +1,6 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
+import io
 import json
 import os
 import random
@@ -194,6 +195,44 @@ def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) 
     }
 
 
+def _handle_request(method: str, path: str, query_string: str):
+    full_path = f"{path}?{query_string}" if query_string else path
+    parsed = urlparse(full_path)
+    qs = parse_qs(parsed.query)
+
+    cors_headers = [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+    ]
+
+    if method == "OPTIONS":
+        return 204, [("Content-Length", "0")] + cors_headers, b""
+
+    if method != "GET":
+        payload = json.dumps({"ok": False, "error": "method not allowed"}, ensure_ascii=False).encode("utf-8")
+        return 405, [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))] + cors_headers, payload
+
+    reg = (qs.get("reg") or qs.get("rc") or qs.get("reg_number") or [""])[0].strip()
+    raw_kind = (qs.get("type") or qs.get("vehicle") or [""])[0].strip().lower()
+    kind = raw_kind if raw_kind in PRESETS else None
+
+    if not reg:
+        payload = json.dumps({"ok": False, "error": "missing query param: ?reg=UP42AL8182"}, ensure_ascii=False).encode("utf-8")
+        return 400, [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))] + cors_headers, payload
+
+    try:
+        result = bajaj_lookup(reg, kind, auto_classify=(kind is None))
+        payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        return 200, [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))] + cors_headers, payload
+    except ValueError as e:
+        payload = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+        return 400, [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))] + cors_headers, payload
+    except Exception as e:
+        payload = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+        return 502, [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(payload)))] + cors_headers, payload
+
+
 class handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -207,34 +246,35 @@ class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        qs = parse_qs(parsed.query)
-        reg = (qs.get("reg") or qs.get("rc") or qs.get("reg_number") or [""])[0].strip()
-        raw_kind = (qs.get("type") or qs.get("vehicle") or [""])[0].strip().lower()
-        kind = raw_kind if raw_kind in PRESETS else None
-
-        if not reg:
-            self._json(400, {"ok": False, "error": "missing query param: ?reg=UP42AL8182"})
-            return
-
-        try:
-            result = bajaj_lookup(reg, kind, auto_classify=(kind is None))
-            self._json(200, result)
-        except ValueError as e:
-            self._json(400, {"ok": False, "error": str(e)})
-        except Exception as e:
-            self._json(502, {"ok": False, "error": str(e)})
-
-    def _json(self, code, obj):
-        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self._cors()
-        self.send_header("Content-Length", str(len(b)))
+        status, headers, body = _handle_request("GET", parsed.path, parsed.query)
+        self.send_response(status)
+        for k, v in headers:
+            if k.lower() != "content-length":
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b)
+        if body:
+            self.wfile.write(body)
 
 
-# Railway / Render direct process entrypoint
+def app(environ, start_response):
+    """WSGI entrypoint for gunicorn main:app."""
+    method = environ.get("REQUEST_METHOD", "GET").upper()
+    path = environ.get("PATH_INFO", "/")
+    query_string = environ.get("QUERY_STRING", "")
+    status_code, headers, body = _handle_request(method, path, query_string)
+
+    reason_map = {
+        200: "200 OK",
+        204: "204 No Content",
+        400: "400 Bad Request",
+        405: "405 Method Not Allowed",
+        502: "502 Bad Gateway",
+    }
+    start_response(reason_map.get(status_code, f"{status_code} Status"), headers)
+    return [body] if body else []
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     server = HTTPServer(("0.0.0.0", port), handler)
