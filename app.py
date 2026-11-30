@@ -77,8 +77,8 @@ def _extract_kind_from_payload(payload) -> str | None:
     return None
 
 
-def classify_vehicle(reg: str) -> tuple[str, dict]:
-    """Call external vehicle classifier API and return ('car'|'bike', meta)."""
+def classify_vehicle(reg: str) -> tuple[str, dict | None]:
+    """Call external vehicle classifier API and return ('car'|'bike', raw_dict_or_None)."""
     reg_norm = normalize(reg)
     url = f"{CLASSIFIER_URL}?{urlencode({'reg_number': reg_norm})}"
     req = urllib.request.Request(
@@ -98,21 +98,94 @@ def classify_vehicle(reg: str) -> tuple[str, dict]:
             try:
                 parsed = json.loads(raw)
             except Exception:
-                parsed = raw
+                parsed = {"raw_text": raw}
             detected = _extract_kind_from_payload(parsed) or "car"
-            return detected, {"source": "classifier_api", "detected": detected, "raw": parsed}
-    except Exception as exc:
-        return "car", {"source": "fallback", "detected": "car", "error": str(exc)}
+            return detected, parsed if isinstance(parsed, dict) else {"value": parsed}
+    except Exception:
+        return "car", None
+
+
+def _clean_vehicle_data(raw_clf: dict | None, unmasked_engine: str, unmasked_chassis: str) -> dict:
+    """Build clean vehicle object without duplicate nested raw or owner_count/owner_serial duplicates."""
+    if not isinstance(raw_clf, dict):
+        return {
+            "engine_no": unmasked_engine or None,
+            "chassis_no": unmasked_chassis or None,
+        }
+
+    # Drop nested duplicate 'raw' and redundant duplicate keys
+    drop_keys = {
+        "raw",
+        "response_code",
+        "response_message",
+        "status",
+        "reg_number",
+        "owner_count",
+        "vehicle_type",
+        "show_full_rc_btn",
+        "model_id",
+        "model_image",
+        "model_engine",
+        "model_mileage",
+        "model_rating",
+        "model_price",
+    }
+
+    cleaned = {k: v for k, v in raw_clf.items() if k not in drop_keys}
+
+    if unmasked_engine:
+        cleaned["engine_no"] = unmasked_engine
+    if unmasked_chassis:
+        cleaned["chassis_no"] = unmasked_chassis
+
+    return cleaned
+
+
+def _clean_bajaj_data(bajaj_raw) -> dict:
+    """Extract non-duplicate Bajaj metadata, IIB summary, and first RTA location."""
+    if not isinstance(bajaj_raw, dict):
+        return {"raw": bajaj_raw}
+
+    resp_json = bajaj_raw.get("responseJson") if isinstance(bajaj_raw.get("responseJson"), dict) else {}
+    vdetails = resp_json.get("vehicleDetails") if isinstance(resp_json.get("vehicleDetails"), dict) else {}
+    iib = resp_json.get("iibResponse") if isinstance(resp_json.get("iibResponse"), dict) else {}
+    rta_list = resp_json.get("rtaLocationList") if isinstance(resp_json.get("rtaLocationList"), list) else []
+
+    policy_details = iib.get("policyDetails") if isinstance(iib.get("policyDetails"), dict) else {}
+    claim_details = iib.get("claimDetails") if isinstance(iib.get("claimDetails"), dict) else {}
+    offence_details = iib.get("offenceDetails") if isinstance(iib.get("offenceDetails"), dict) else {}
+    iib_err = iib.get("applicationError") if isinstance(iib.get("applicationError"), dict) else {}
+
+    return {
+        "referenceId": resp_json.get("referenceId"),
+        "isIIBEnabled": resp_json.get("isIIBEnabled"),
+        "vehicleMakeCode": vdetails.get("vehicleMake"),
+        "vehicleModelCode": vdetails.get("vehicleModel"),
+        "vehicleSubTypeCode": vdetails.get("vehicleSubType"),
+        "yearOfManufacture": vdetails.get("yearOfManufacture"),
+        "vehicleGVW": vdetails.get("vehicleGVW"),
+        "mailingPINCode": vdetails.get("mailingPINCode"),
+        "iib": {
+            "referenceNo": iib.get("referenceNo"),
+            "errorCode": iib_err.get("errorCode"),
+            "errorDescription": iib_err.get("errorDescription"),
+            "policyMessage": policy_details.get("policyOutputMessage"),
+            "claimMessage": claim_details.get("claimOutputMessage"),
+            "offenceStatus": offence_details.get("offenceOutputStatus"),
+            "offenceMessage": offence_details.get("offenceOutputMessage"),
+        },
+        "rtaLocation": rta_list[0] if rta_list else None,
+    }
 
 
 def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) -> dict:
     reg_fmt = format_reg(reg)
-    classifier_info = None
+    raw_clf = None
 
     chosen_kind = (kind or "").strip().lower()
     if chosen_kind not in PRESETS:
         if auto_classify:
-            chosen_kind, classifier_info = classify_vehicle(reg)
+            chosen_kind, raw_clf = classify_vehicle(reg)
         else:
             chosen_kind = "car"
 
@@ -163,22 +236,36 @@ def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) 
             "Origin": "https://www.bajajgeneralinsurance.com",
         },
     )
+
     with urllib.request.urlopen(req, timeout=40) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         try:
-            data = json.loads(raw)
+            bajaj_parsed = json.loads(raw)
         except Exception:
-            data = {"raw": raw}
-        return {
-            "ok": True,
-            "reg": normalize(reg),
-            "reg_fmt": reg_fmt,
-            "type": chosen_kind,
-            "classifier": classifier_info,
-            "vehicleTypeCode": p["vehicleTypeCode"],
-            "productCode": p["productCode"],
-            "data": data,
-        }
+            bajaj_parsed = {"raw": raw}
+
+    vdetails = (
+        bajaj_parsed.get("responseJson", {}).get("vehicleDetails", {})
+        if isinstance(bajaj_parsed, dict)
+        else {}
+    )
+    unmasked_engine = (vdetails.get("engineNo") or "").strip()
+    unmasked_chassis = (vdetails.get("chassisNo") or "").strip()
+
+    vehicle_clean = _clean_vehicle_data(raw_clf, unmasked_engine, unmasked_chassis)
+    if vdetails.get("rtoLocation") and not vehicle_clean.get("rto"):
+        vehicle_clean["rto"] = vdetails.get("rtoLocation")
+
+    return {
+        "ok": True,
+        "reg": normalize(reg),
+        "reg_fmt": reg_fmt,
+        "type": chosen_kind,
+        "vehicleTypeCode": p["vehicleTypeCode"],
+        "productCode": p["productCode"],
+        "vehicle": vehicle_clean,
+        "bajaj": _clean_bajaj_data(bajaj_parsed),
+    }
 
 
 class handler(BaseHTTPRequestHandler):
