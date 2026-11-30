@@ -1,5 +1,5 @@
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 import json
 import re
 import urllib.request
@@ -9,6 +9,7 @@ BAJAJ_URL = (
     "https://www.bajajgeneralinsurance.com/content/bagic/"
     "api.motor-get-vehicle-details.json"
 )
+CLASSIFIER_URL = "https://lodi-alpha.vercel.app/"
 
 # car vs bike presets
 PRESETS = {
@@ -46,12 +47,76 @@ def format_reg(reg: str) -> str:
     return f"{m.group(1)}-{rto}-{m.group(3)}-{m.group(4)}"
 
 
-def bajaj_lookup(reg: str, kind: str = "car") -> dict:
-    kind = (kind or "car").lower()
-    if kind not in PRESETS:
-        kind = "car"
-    p = PRESETS[kind]
+def _extract_kind_from_payload(payload) -> str | None:
+    """Recursively look for a car/bike/two-wheeler/four-wheeler hint in JSON or text."""
+    bike_tokens = ("bike", "two", "2w", "motorcycle", "scooter", "moped")
+    car_tokens = ("car", "four", "4w", "lmv", "sedan", "suv", "hatchback")
+
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            key_l = str(k).lower()
+            if any(t in key_l for t in ("type", "category", "vehicle", "class", "kind")):
+                found = _extract_kind_from_payload(v)
+                if found:
+                    return found
+        for v in payload.values():
+            found = _extract_kind_from_payload(v)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _extract_kind_from_payload(item)
+            if found:
+                return found
+    elif isinstance(payload, str):
+        s = payload.lower()
+        if any(t in s for t in bike_tokens):
+            return "bike"
+        if any(t in s for t in car_tokens):
+            return "car"
+    return None
+
+
+def classify_vehicle(reg: str) -> tuple[str, dict]:
+    """Call external vehicle classifier API and return ('car'|'bike', meta)."""
+    reg_norm = normalize(reg)
+    url = f"{CLASSIFIER_URL}?{urlencode({'reg_number': reg_norm})}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = raw
+            detected = _extract_kind_from_payload(parsed) or "car"
+            return detected, {"source": "classifier_api", "detected": detected, "raw": parsed}
+    except Exception as exc:
+        return "car", {"source": "fallback", "detected": "car", "error": str(exc)}
+
+
+def bajaj_lookup(reg: str, kind: str | None = None, auto_classify: bool = True) -> dict:
     reg_fmt = format_reg(reg)
+    classifier_info = None
+
+    chosen_kind = (kind or "").strip().lower()
+    if chosen_kind not in PRESETS:
+        if auto_classify:
+            chosen_kind, classifier_info = classify_vehicle(reg)
+        else:
+            chosen_kind = "car"
+
+    p = PRESETS[chosen_kind]
 
     body = {
         "data": json.dumps(
@@ -81,7 +146,7 @@ def bajaj_lookup(reg: str, kind: str = "car") -> dict:
         )
     }
 
-    form = urllib.parse.urlencode(body).encode()
+    form = urlencode(body).encode()
     req = urllib.request.Request(
         BAJAJ_URL,
         data=form,
@@ -108,14 +173,12 @@ def bajaj_lookup(reg: str, kind: str = "car") -> dict:
             "ok": True,
             "reg": normalize(reg),
             "reg_fmt": reg_fmt,
-            "type": kind,
+            "type": chosen_kind,
+            "classifier": classifier_info,
             "vehicleTypeCode": p["vehicleTypeCode"],
             "productCode": p["productCode"],
             "data": data,
         }
-
-
-import urllib.parse
 
 
 class handler(BaseHTTPRequestHandler):
@@ -132,14 +195,15 @@ class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         qs = parse_qs(urlparse(self.path).query)
         reg = (qs.get("reg") or qs.get("rc") or [""])[0].strip()
-        kind = (qs.get("type") or qs.get("vehicle") or ["car"])[0].strip().lower()
+        raw_kind = (qs.get("type") or qs.get("vehicle") or [""])[0].strip().lower()
+        kind = raw_kind if raw_kind in PRESETS else None
 
         if not reg:
             self._json(400, {"ok": False, "error": "missing ?reg=UP42AL8182"})
             return
 
         try:
-            result = bajaj_lookup(reg, kind)
+            result = bajaj_lookup(reg, kind, auto_classify=(kind is None))
             self._json(200, result)
         except ValueError as e:
             self._json(400, {"ok": False, "error": str(e)})
